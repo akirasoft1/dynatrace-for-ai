@@ -8,15 +8,14 @@ Runtime Vulnerability Analytics (RVA) see [vulnerabilities-dynatrace.md](vulnera
 > provider scoping, double-counting guard, cross-provider summary →
 > [all-security-events.md](all-security-events.md) · repository coalescing,
 > lifecycle anti-join → [common-patterns.md](common-patterns.md) · mapping findings
-> to runtime entities → [dt-sec-contextualization entity-enrichment.md](../../dt-sec-contextualization/references/entity-enrichment.md).
+> to runtime entities → `dt-sec-contextualization/references/entity-enrichment.md`.
 
 ## Contents
 
-- [Top vulnerable components (libraries)](#top-vulnerable-components-libraries--external-findings-uc-v9)
-- [External vulnerable container images](#external-vulnerable-container-images)
-- [Verify external vulnerability findings with RVA](#verify-external-vulnerability-findings-with-rva)
-- [External container-image findings also detected by RVA on the same running K8s workload](#external-container-image-findings-also-detected-by-rva-on-the-same-running-k8s-workload)
+- [Rankings (components, container images, code artifacts)](#rankings-components-container-images-code-artifacts) (moved to `vulnerabilities-rankings.md`)
+- [Verify external findings against RVA](#verify-external-findings-against-rva)
 - [Critical external vulnerabilities newly reported in the last 7d](#critical-external-vulnerabilities-newly-reported-in-the-last-7d-not-in-the-prior-7d)
+  - [Report rows: external vulnerabilities](#report-rows-external-vulnerabilities)
 - [Cross-provider vulnerability view](#cross-provider-vulnerability-view)
 - [Mapping external findings to runtime entities](#mapping-external-findings-to-runtime-entities)
 
@@ -39,19 +38,36 @@ already a discrete finding. Dedup is still useful when the same finding is re-in
 > equality checks. Do **not** query invented fields such as
 > `vulnerability.cve.id` or `vulnerability.cve.ids`.
 
+> **Mandatory SD-isNotNull guard (nine fields).** Severity/count summaries (per-object, entity- or name-scoped,
+> cross-provider) must carry **all nine**: `event.id`, `event.provider`, `finding.type`, `finding.id`,
+> `finding.time.created`, `finding.title`, `dt.security.risk.level`, `object.id`, `object.type` — copy the block from
+> the *Summary for named objects* template below and keep it whole when adapting (authoritative:
+> [all-security-events.md § Mandatory guards](all-security-events.md#mandatory-guards-for-any-cross-provider-count-or-summary)).
+> A three-field subset is not the guard. The distinct-vulnerability rankings (top vulnerabilities, container images,
+> code artifacts) use a lighter identity guard on purpose: some providers (Amazon ECR) leave `finding.type` null, so
+> the full guard would empty them.
+
 **All external vulnerabilities:**
 
 ```dql
 fetch security.events
+| filter in(dt.openpipeline.source, {"/platform/ingest/v1/security.events", "data_extraction"})
 | filter event.type == "VULNERABILITY_FINDING"
-| filterOut event.provider=="Dynatrace" or product.vendor=="Dynatrace"
 ```
+
+External means a positive filter on the known ingest sources (`/platform/ingest/v1/security.events`, `data_extraction`),
+which also prunes the scan (24h of external vulnerabilities: 49 MB instead of 1.5 GB). Never `!=` or `filterOut` the
+built-in source for external data. Events with no `dt.openpipeline.source` (Runecast Analyzer on one tenant) count as
+Dynatrace events, not external. An integration that ingests through another source value is missed: list the values with
+`summarize count(), by:{dt.openpipeline.source}` and add the new one to the `in(...)` list. Scope a named vendor with
+`product.vendor` / `event.provider`.
 
 **Vulnerabilities-app compatibility check** (validates all SD-required fields are
 present):
 
 ```dql
 fetch security.events
+| filter in(dt.openpipeline.source, {"/platform/ingest/v1/security.events", "data_extraction"})
 | filter event.type == "VULNERABILITY_FINDING"
 | filter isNotNull(event.id)
      and isNotNull(event.provider)
@@ -67,311 +83,87 @@ fetch security.events
 
 **Top 10 external vulnerabilities by affected object count:**
 
+One row per vulnerability (`vulnerability.id`), carrying its risk level, finding count, and CVE list.
+
 ```dql
 fetch security.events
+| filter in(dt.openpipeline.source, {"/platform/ingest/v1/security.events", "data_extraction"})
 | filter event.type=="VULNERABILITY_FINDING"
-| filterOut event.provider=="Dynatrace" or product.vendor=="Dynatrace"
-| fieldsAdd repository=coalesce(artifact.repository, container_image.repository)
 | filterOut isNull(finding.id) OR isNull(object.id) OR isNull(vulnerability.id)
 | fieldsAdd component_name = coalesce(software_component.name, component.name),
             component_version = component.version
 | dedup {object.id, vulnerability.id, component_name, component_version}, sort: {timestamp desc}
 | summarize {
     `Risk score`=toDouble(takeMax(dt.security.risk.score)),
-    `Affected objects`=countDistinctExact(object.id),
-    `Vulnerable components`=countDistinctExact(component_name)
-  }, by:{Vulnerability=vulnerability.title, `Risk level`=dt.security.risk.level}
-| sort {`Risk score`, direction:"descending"}
-| fields `Risk level`, Vulnerability, `Affected objects`, `Vulnerable components`
-| limit 10
-```
-
-## Top vulnerable components (libraries) — external findings (UC-V9)
-
-External scanners carry component info primarily in `software_component.*`; use
-legacy `component.*` only as a fallback:
-
-```dql
-fetch security.events
-| filter event.type == "VULNERABILITY_FINDING"
-| filterOut event.provider=="Dynatrace" or product.vendor=="Dynatrace"
-| fieldsAdd component_name = coalesce(software_component.name, component.name),
-            component_version = component.version
-| filter isNotNull(component_name)
-| dedup {component_name, component_version, vulnerability.id}
-| summarize {
+    `Risk level`=takeFirst(dt.security.risk.level),
     Findings=count(),
-    Critical=countIf(dt.security.risk.level=="CRITICAL"),
-    High=countIf(dt.security.risk.level=="HIGH"),
     `Affected objects`=countDistinctExact(object.id),
-    `Affected images`=countDistinctExact(container_image.digest)
-  }, by:{Component=component_name, Version=component_version}
-| sort Critical desc, High desc
+    `Vulnerable components`=countDistinctExact(component_name),
+    CVEs=collectDistinct(vulnerability.references.cve, expand:true)
+  }, by:{Vulnerability=vulnerability.title, vulnerability.id}
+| sort {`Risk score`, direction:"descending"}, {`Affected objects`, direction:"descending"}
+| fields `Risk level`, `Risk score`, Vulnerability, vulnerability.id, CVEs,
+         `Affected objects`, `Vulnerable components`, Findings
 | limit 10
 ```
 
-## External vulnerable container images
+**Summary of external findings for named objects** (per-object severity counts; the reference shape for any
+entity- or name-scoped external summary):
 
-Lists vulnerable container images with identity preserved — repository, image name, and digest are all included in the `by:` keys so findings from different registries or digest versions are never collapsed together. Uses `coalesce(artifact.repository, container_image.repository)` (see [common-patterns.md § 12](common-patterns.md)) because external scanners populate one of the two repository fields. `container_image.digest` is the primary image identity field — `container_image.name` is not reliably populated by external providers.
+Placeholders: `${objectName}` — case-insensitive fragment of `object.name`, for example `unguard`.
 
-```dql
-fetch security.events, from: -24h
+```dql-template
+fetch security.events, from:now()-24h
+| filter in(dt.openpipeline.source, {"/platform/ingest/v1/security.events", "data_extraction"})
 | filter event.type == "VULNERABILITY_FINDING"
-| filterOut event.provider == "Dynatrace" OR product.vendor == "Dynatrace"
-// SD-isNotNull guard — mandatory for cross-provider counts
-| filter isNotNull(finding.id) AND isNotNull(object.id) AND isNotNull(dt.security.risk.level)
-// Coalesce both repository fields
-| fieldsAdd repository = coalesce(artifact.repository, container_image.repository)
-// Dedup: same finding on same image digest from same provider counts once
-| dedup {event.provider, finding.id, object.id, dt.security.risk.level}, sort: {timestamp desc}
-// Preserve full identity before ranking — do not group only by image name
+// SD-isNotNull guard — mandatory, keep all nine fields (never trim to a subset)
+| filter isNotNull(event.id) AND isNotNull(event.provider) AND isNotNull(finding.type)
+     AND isNotNull(finding.id) AND isNotNull(finding.time.created) AND isNotNull(finding.title)
+     AND isNotNull(dt.security.risk.level) AND isNotNull(object.id) AND isNotNull(object.type)
+| filter contains(object.name, "${objectName}", caseSensitive:false)
 | summarize {
-    findings.count = count(),
+    Findings = count(),
     Critical = countIf(dt.security.risk.level == "CRITICAL"),
-    High = countIf(dt.security.risk.level == "HIGH"),
-    vulnerabilities = collectDistinct(finding.title),
-    providers = collectDistinct(event.provider)
-  }, by: {repository, ObjectName = object.name, ImageDigest = container_image.digest, object.type}
-| sort Critical desc, High desc
-| limit 50
+    High     = countIf(dt.security.risk.level == "HIGH"),
+    Medium   = countIf(dt.security.risk.level == "MEDIUM"),
+    Low      = countIf(dt.security.risk.level == "LOW"),
+    SampleTitles = collectDistinct(finding.title, maxLength: 5)
+  }, by: {event.type, event.provider, product.name, object.name, object.type}
+| sort Critical desc, High desc, Findings desc
 ```
 
-## Verify external vulnerability findings with RVA
+## Rankings (components, container images, code artifacts)
 
-Use this use case when the user asks whether external vendor vulnerability
-findings are confirmed by Dynatrace Runtime Vulnerability Analytics (RVA), for
-example: "does this external image finding run in my K8s environment and match
-an RVA vulnerability?" or "does a Qualys host finding correspond to a runtime
-vulnerability on the same host?"
+"Top vulnerable libraries / container images / code artifacts" over external findings are in
+[vulnerabilities-rankings.md](vulnerabilities-rankings.md) (§ UC-V9 and the two sections after it),
+next to the RVA rankings. This file keeps the external finding semantics, verification and
+newly-reported queries.
 
-Verification is a two-stage process:
+## Verify external findings against RVA
 
-1. **Same vulnerability:** match external `VULNERABILITY_FINDING` rows to open RVA
-   rows by CVE using `vulnerability.references.cve` on both sides. Expand the CVE
-   array first. Do not use `vulnerability.cve.id` / `.ids`.
-2. **Related runtime entity/resource/artifact:** prove that the external object is
-   related to an RVA runtime entity through one of the supported relationship
-   paths below.
-
-| External evidence | Runtime relationship proof | Use when |
-|---|---|---|
-| `dt.smartscape_source.id`, DT-style `object.id`, or `dt.entity.*` | Direct ID match to `affected_entity.id` or `related_entities.*.ids` from RVA | External provider already emits Dynatrace/Smartscape IDs |
-| `object.type == "CONTAINER_IMAGE"` + `container_image.digest` | `smartscapeNodes CONTAINER` by `container.image.digest`, then container → K8s workload, then same RVA `related_entities.kubernetes_workloads.names` | Image scanners such as Snyk Container, Inspector, registry scanners |
-| `host.ip` | Expand `host.ip`, join to `smartscapeNodes HOST.ip`, then same RVA `related_entities.hosts.ids` | Host scanners that report IP addresses but no DT entity ID |
-
-Report both stages separately: "same CVE found" is weaker than "same CVE found
-and mapped to the same runtime workload/host/entity". If only stage 1 matches,
-state that runtime relatedness was not proven.
-
-### Direct Smartscape / DT entity ID verification
-
-Use this path first when external findings carry DT-style entity IDs. It proves a
-same-CVE match and then checks whether the external entity ID is the RVA affected
-entity or appears in the RVA related entity arrays.
-
-```dql
-fetch security.events, from:now()-24h
-| filter event.type == "VULNERABILITY_FINDING"
-| filterOut event.provider == "Dynatrace" OR product.vendor == "Dynatrace"
-| filter isNotNull(vulnerability.references.cve)
-| fieldsAdd external_entity_ids = arrayRemoveNulls(array(
-      toString(dt.smartscape_source.id),
-      toString(dt.entity.host),
-      toString(dt.entity.process_group),
-      toString(dt.entity.process_group_instance),
-      toString(dt.entity.kubernetes_node),
-      toString(dt.entity.kubernetes_cluster),
-      object.id))
-| filter arraySize(external_entity_ids) > 0
-| expand external_entity_id = external_entity_ids
-| expand cve = vulnerability.references.cve
-| dedup {event.provider, finding.id, object.id, external_entity_id, cve}, sort:{timestamp desc}
-| join [
-    fetch security.events, from:now()-30m
-    | filter event.type == "VULNERABILITY_STATE_REPORT_EVENT"
-          OR event.type == "VULNERABILITY_OPEN_EVENT"
-          OR event.type == "VULNERABILITY_MUTED_EVENT"
-    | filter event.level == "ENTITY" AND vulnerability.resolution.status == "OPEN"
-    | filter isNotNull(vulnerability.references.cve)
-    | expand rva_cve = vulnerability.references.cve
-    | dedup {vulnerability.display_id, affected_entity.id}, sort:{timestamp desc}
-    | fields rva_cve,
-             rva_display_id = vulnerability.display_id,
-             rva_title = vulnerability.title,
-             rva_entity_id = affected_entity.id,
-             rva_entity_name = affected_entity.name,
-             rva_hosts = related_entities.hosts.ids,
-             rva_workloads = related_entities.kubernetes_workloads.ids,
-             rva_clusters = related_entities.kubernetes_clusters.ids,
-             rva_services = related_entities.services.ids
-  ], kind:inner, on:{left[cve] == right[rva_cve]},
-     fields:{rva_display_id, rva_title, rva_entity_id, rva_entity_name,
-             rva_hosts, rva_workloads, rva_clusters, rva_services}
-| fieldsAdd runtime_related = external_entity_id == rva_entity_id
-      OR in(external_entity_id, rva_hosts)
-      OR in(external_entity_id, rva_workloads)
-      OR in(external_entity_id, rva_clusters)
-      OR in(external_entity_id, rva_services)
-| filter runtime_related == true
-| summarize {
-    ExternalFindings = count(),
-    Providers = collectDistinct(event.provider, maxLength: 10),
-    ExternalObjects = collectDistinct(object.name, maxLength: 10),
-    RVAEntities = collectDistinct(rva_entity_name, maxLength: 10),
-    RVADisplayIds = collectDistinct(rva_display_id, maxLength: 10),
-    RVATitles = collectDistinct(rva_title, maxLength: 10)
-  }, by:{cve, external_entity_id}
-| sort ExternalFindings desc
-```
-
-### Host/IP verification
-
-Use this path when the external vendor reports host IPs but not DT entity IDs.
-It resolves `host.ip` to a Smartscape HOST and then requires the same host to be
-present in RVA `related_entities.hosts.ids` for the same CVE.
-
-```dql
-fetch security.events, from:now()-24h
-| filter event.type == "VULNERABILITY_FINDING"
-| filterOut event.provider == "Dynatrace" OR product.vendor == "Dynatrace"
-| filter isNotNull(vulnerability.references.cve) AND isNotNull(host.ip)
-| expand cve = vulnerability.references.cve
-| expand host.ip
-| fieldsAdd normalized_ip = ip(host.ip)
-| join [
-    smartscapeNodes HOST
-    | expand ip
-    | fields host_id = id, host_name = name, normalized_ip = ip
-  ], kind:inner, on:{normalized_ip}, fields:{host_id, host_name}
-| dedup {event.provider, finding.id, object.id, host_id, cve}, sort:{timestamp desc}
-| join [
-    fetch security.events, from:now()-30m
-    | filter event.type == "VULNERABILITY_STATE_REPORT_EVENT"
-          OR event.type == "VULNERABILITY_OPEN_EVENT"
-          OR event.type == "VULNERABILITY_MUTED_EVENT"
-    | filter event.level == "ENTITY" AND vulnerability.resolution.status == "OPEN"
-    | filter isNotNull(vulnerability.references.cve)
-    | expand rva_cve = vulnerability.references.cve
-    | dedup {vulnerability.display_id, affected_entity.id}, sort:{timestamp desc}
-    | fields rva_cve,
-             rva_display_id = vulnerability.display_id,
-             rva_title = vulnerability.title,
-             rva_entity_name = affected_entity.name,
-             rva_component = affected_entity.vulnerable_component.name,
-             rva_hosts = related_entities.hosts.ids
-  ], kind:inner, on:{left[cve] == right[rva_cve]},
-     fields:{rva_display_id, rva_title, rva_entity_name, rva_component, rva_hosts}
-| filter in(host_id, rva_hosts)
-| summarize {
-    ExternalFindings = count(),
-    Providers = collectDistinct(event.provider, maxLength: 10),
-    ExternalTitles = collectDistinct(coalesce(finding.title, vulnerability.title), maxLength: 10),
-    RVAEntities = collectDistinct(rva_entity_name, maxLength: 10),
-    RVAComponents = collectDistinct(rva_component, maxLength: 10),
-    RVADisplayIds = collectDistinct(rva_display_id, maxLength: 10)
-  }, by:{cve, host_id, host_name}
-| sort ExternalFindings desc
-```
-
-## External container-image findings also detected by RVA on the same running K8s workload
-
-For questions like "are external image-scanner vulnerabilities also detected by
-RVA, and is the scanned image actually running in Kubernetes?", use a strict
-three-way correlation:
-
-1. external `VULNERABILITY_FINDING` rows scoped to `object.type == "CONTAINER_IMAGE"`;
-2. runtime `smartscapeNodes CONTAINER` matched by `container_image.digest`;
-3. open RVA rows matched by `vulnerability.references.cve` **and** the same
-   Kubernetes workload name.
-
-Do not use `vulnerability.cve.id` / `.ids`; CVEs are in
-`vulnerability.references.cve`. Smartscape reference fields are arrays, so unwrap
-them with `arrayFirst(...)` before joining.
-
-```dql
-fetch security.events, from:now()-7d
-| filter event.type == "VULNERABILITY_FINDING"
-| filterOut event.provider == "Dynatrace" OR product.vendor == "Dynatrace"
-| filter object.type == "CONTAINER_IMAGE"
-| filter isNotNull(container_image.digest) AND isNotNull(vulnerability.references.cve)
-| expand cve = vulnerability.references.cve
-| fieldsAdd repository = coalesce(artifact.repository, container_image.repository),
-            image_ref = concat(coalesce(repository, container_image.name, object.name), "@", container_image.digest),
-            component_name = coalesce(software_component.name, component.name)
-| dedup {event.provider, finding.id, object.id, container_image.digest, cve}, sort:{timestamp desc}
-| join [
-    smartscapeNodes CONTAINER
-    | fields dt.container.id = id, dt.container.name = name, container.image.digest, references
-    | fieldsAdd dt.k8s.workload.id = coalesce(arrayFirst(references[is_part_of.k8s_deployment]),
-                                  coalesce(arrayFirst(references[is_part_of.k8s_daemonset]),
-                                    coalesce(arrayFirst(references[is_part_of.k8s_cronjob]),
-                                      coalesce(arrayFirst(references[is_part_of.k8s_statefulset]),
-                                        coalesce(arrayFirst(references[is_part_of.k8s_job]), arrayFirst(references[is_part_of.k8s_replicaset]))))))
-    | fieldsKeep dt.container.id, dt.container.name, container.image.digest, dt.k8s.workload.id
-  ], kind:inner, on:{left[container_image.digest] == right[container.image.digest]},
-     fields:{dt.container.id, dt.container.name, dt.k8s.workload.id}
-| join [
-    smartscapeNodes {K8S_DEPLOYMENT, K8S_DAEMONSET, K8S_CRONJOB, K8S_STATEFULSET, K8S_JOB, K8S_REPLICASET}
-    | fields dt.k8s.workload.id = id, runtime_workload_name = name
-  ], kind:inner, on:{left[dt.k8s.workload.id] == right[dt.k8s.workload.id]},
-     fields:{runtime_workload_name}
-| join [
-    fetch security.events, from:now()-30m
-    | filter event.type == "VULNERABILITY_STATE_REPORT_EVENT"
-          OR event.type == "VULNERABILITY_OPEN_EVENT"
-          OR event.type == "VULNERABILITY_MUTED_EVENT"
-    | filter event.level == "ENTITY"
-    | filter vulnerability.resolution.status == "OPEN"
-    | filter isNotNull(vulnerability.references.cve)
-    | expand rva_cve = vulnerability.references.cve
-    | expand rva_workload_name = related_entities.kubernetes_workloads.names
-    | dedup {vulnerability.display_id, affected_entity.id}, sort:{timestamp desc}
-    | fields rva_cve, rva_workload_name,
-             rva_display_id = vulnerability.display_id,
-             rva_title = vulnerability.title,
-             rva_entity_id = affected_entity.id,
-             rva_entity_name = affected_entity.name,
-             rva_component = affected_entity.vulnerable_component.name
-  ], kind:inner, on:{left[cve] == right[rva_cve], left[runtime_workload_name] == right[rva_workload_name]},
-     fields:{rva_display_id, rva_title, rva_entity_id, rva_entity_name, rva_component}
-| summarize {
-    ExternalFindings = count(),
-    Providers = collectDistinct(event.provider, maxLength: 10),
-    Products = collectDistinct(product.name, maxLength: 10),
-    RiskLevels = collectDistinct(dt.security.risk.level, maxLength: 10),
-    Images = collectDistinct(image_ref, maxLength: 10),
-    RunningContainers = countDistinct(dt.container.id),
-    RuntimeContainers = collectDistinct(dt.container.name, maxLength: 10),
-    ExternalTitles = collectDistinct(coalesce(finding.title, vulnerability.title), maxLength: 10),
-    ExternalComponents = collectDistinct(component_name, maxLength: 10),
-    RVAEntities = countDistinct(rva_entity_id),
-    RVAEntityNames = collectDistinct(rva_entity_name, maxLength: 10),
-    RVAComponents = collectDistinct(rva_component, maxLength: 10),
-    RVADisplayIds = collectDistinct(rva_display_id, maxLength: 10),
-    RVATitles = collectDistinct(rva_title, maxLength: 10)
-  }, by:{cve, runtime_workload_name}
-| sort ExternalFindings desc, RunningContainers desc
-| limit 50
-```
+Verifying external findings against Dynatrace RVA, and against running K8s workloads or
+hosts, is done in dt-sec-contextualization `external-finding-verification.md`. It takes
+the finding set produced here and works in two stages: (1) same CVE on both sides via
+`vulnerability.references.cve`, then (2) the same runtime entity (direct Smartscape id,
+container-image digest to workload, or `host.ip` to HOST). Report the stages separately.
+RVA counts and rankings stay in [vulnerabilities-dynatrace.md](vulnerabilities-dynatrace.md), RVA lifecycle in [vulnerabilities-lifecycle.md](vulnerabilities-lifecycle.md).
 
 ## Critical external vulnerabilities newly reported in the last 7d (not in the prior 7d)
 
 "What's genuinely new this week?" — take this period's critical external findings and anti-join
-(outer join + `isNull(right…)`) against the prior 7-day period, deduped per `{object.id, vulnerability.id}`:
+(left outer join + `isNull(right…)`) against the prior 7-day period, deduped per `{object.id, vulnerability.id}`:
 
 ```dql
 // This period's critical external findings
 fetch security.events, from:-7d, to:now()
-| filter event.type == "VULNERABILITY_FINDING"
-     AND product.vendor != "Dynatrace" AND event.provider != "Dynatrace"
-     AND dt.security.risk.level == "CRITICAL"
+| filter in(dt.openpipeline.source, {"/platform/ingest/v1/security.events", "data_extraction"})
+| filter event.type == "VULNERABILITY_FINDING" AND dt.security.risk.level == "CRITICAL"
 | dedup {object.id, vulnerability.id}
 // Anti-join the previous 7-day window
-| join kind:outer, on:{object.id, vulnerability.id}, [
+| join kind:leftOuter, on:{object.id, vulnerability.id}, [
     fetch security.events, from:-14d, to:-7d
-    | filter event.type == "VULNERABILITY_FINDING"
-         AND product.vendor != "Dynatrace" AND event.provider != "Dynatrace"
-         AND dt.security.risk.level == "CRITICAL"
+    | filter in(dt.openpipeline.source, {"/platform/ingest/v1/security.events", "data_extraction"})
+    | filter event.type == "VULNERABILITY_FINDING" AND dt.security.risk.level == "CRITICAL"
     | dedup {object.id, vulnerability.id}
     | fields object.id, vulnerability.id
   ]
@@ -384,6 +176,60 @@ fetch security.events, from:-7d, to:now()
 
 > Adjust `dt.security.risk.level` (or drop it) and the window offsets for other severities / cadences.
 
+**Reading the result.** One row is one affected object, not one vulnerability: a registry scanner such
+as Amazon ECR reports one finding per image digest (`object.id` is the image ARN, `object.name` the
+repository), so a CVE appears once per image, and Qualys, Snyk and GitHub Advanced Security repeat it
+per host or repository. For "how many new vulnerabilities" count `countDistinctExact(vulnerability.id)`;
+keep the per-object rows for "which objects". Do not change the key to `object.name`: that hides a new
+image in a repository that already had the CVE. The level is vendor-reported, so a `CRITICAL` row can
+carry score 0 (for example ECR "Platform End Of Life"); call those out instead of dropping them. The
+14-day scan is heavy (about 77 GB on a busy tenant): narrow the window or the provider when asked for
+less.
+
+**Join kind and scan awareness.** The anti-join uses `kind:leftOuter`: `kind:outer` is a full outer join and adds
+baseline-only rows, which the `isNull(right…)` filter hides here but a summary placed before it would count. Unlike the
+Dynatrace RVA recipe ([vulnerabilities-dynatrace.md § Net new in a period](vulnerabilities-dynatrace.md#net-new-in-a-period-scan-aware-anti-join)),
+this anti-join does not check that the object was reported in the previous period at all, so an object a scanner did not
+report then looks new; say so beside a "new" figure when it matters.
+
+### Report rows: external vulnerabilities
+
+Building blocks for a report: one row per external `VULNERABILITY_FINDING` in the common row shape of
+[SKILL.md § Report rows](../SKILL.md#report-rows-building-blocks-for-reports) (`Origin`, `Provider`, `Risk`, `Item`, `Title`,
+`finding.id`, `EventId`, `EventTs`, `EntityKey`, `EntityName`, `EntityType`, plus `FindingLinkable`); `Provider` is `event.provider`.
+`FindingLinkable` is true when the finding carries every field the Vulnerabilities app requires (the compatibility check below, minus the risk level the rows already filter on); a finding that misses one (for example Amazon ECR rows with a null `finding.type`) stays in every count but the ranked tail takes its sample finding, and so its link, only from linkable rows. The tail takes it through the guarded `takeFirst(if(FindingLinkable == false, null, else: ...))` form given in the [ranked summary tail](common-patterns.md#ranked-summary-tail); no other row block carries the field. Substitute `<risk-levels>` and
+`<period>`; change nothing else. Compose them with the [ranked summary tail](common-patterns.md#ranked-summary-tail) as its own query (one per origin; the native rows of
+[vulnerabilities-dynatrace.md](vulnerabilities-dynatrace.md#report-rows-native-vulnerabilities) are another query, no `append`).
+
+**New in `<period>`**: findings whose `finding.time.created` lies within `<period>` (the created-time reading for external
+findings; unlike Dynatrace findings, whose `finding.time.created` is a re-emission time). For "reported this period and not in
+the previous one" use the anti-join above.
+
+```dql-template
+fetch security.events, from:now()-<period>
+| filter in(dt.openpipeline.source, {"/platform/ingest/v1/security.events", "data_extraction"})
+| filter event.type == "VULNERABILITY_FINDING"
+| dedup {finding.id}, sort:{timestamp desc}
+| filter in(dt.security.risk.level, {<risk-levels>})
+| filter toTimestamp(finding.time.created) > now() - <period>
+| fieldsAdd Origin = "external", Provider = event.provider, Risk = dt.security.risk.level, Item = coalesce(vulnerability.id, finding.title), Title = coalesce(vulnerability.title, finding.title), EntityKey = toString(coalesce(dt.smartscape_source.id, object.id)), EntityLinkable = isNotNull(dt.smartscape_source.id), FindingLinkable = isNotNull(event.id) and isNotNull(event.provider) and isNotNull(finding.type) and isNotNull(dt.security.risk.score) and isNotNull(finding.id) and isNotNull(finding.title) and isNotNull(object.id) and isNotNull(object.type) and isNotNull(finding.time.created), EntityName = coalesce(object.name, object.id), EntityType = coalesce(dt.smartscape_source.type, object.type)
+| fields Origin, Provider, Risk, Item, Title, finding.id, EventId = event.id, EventTs = unixMillisFromTimestamp(timestamp), EntityKey, EntityLinkable, EntityName, EntityType, FindingLinkable
+```
+
+**Current**: external findings of the last `24h`, deduplicated by `finding.id`. Both recipes keep the latest row of each finding
+first and filter the risk level (and the created time) after it, so a finding that a scanner later downgraded is judged by its
+latest level, not by an older CRITICAL row.
+
+```dql-template
+fetch security.events, from:now()-24h
+| filter in(dt.openpipeline.source, {"/platform/ingest/v1/security.events", "data_extraction"})
+| filter event.type == "VULNERABILITY_FINDING"
+| dedup {finding.id}, sort:{timestamp desc}
+| filter in(dt.security.risk.level, {<risk-levels>})
+| fieldsAdd Origin = "external", Provider = event.provider, Risk = dt.security.risk.level, Item = coalesce(vulnerability.id, finding.title), Title = coalesce(vulnerability.title, finding.title), EntityKey = toString(coalesce(dt.smartscape_source.id, object.id)), EntityLinkable = isNotNull(dt.smartscape_source.id), FindingLinkable = isNotNull(event.id) and isNotNull(event.provider) and isNotNull(finding.type) and isNotNull(dt.security.risk.score) and isNotNull(finding.id) and isNotNull(finding.title) and isNotNull(object.id) and isNotNull(object.type) and isNotNull(finding.time.created), EntityName = coalesce(object.name, object.id), EntityType = coalesce(dt.smartscape_source.type, object.type)
+| fields Origin, Provider, Risk, Item, Title, finding.id, EventId = event.id, EventTs = unixMillisFromTimestamp(timestamp), EntityKey, EntityLinkable, EntityName, EntityType, FindingLinkable
+```
+
 ## Cross-provider vulnerability view
 
 To combine Dynatrace-native (canonical RVA pattern) with ingested findings using the
@@ -395,4 +241,6 @@ normalized fields `dt.security.risk.level`, `finding.id`, `finding.title`,
 
 External findings carry `object.*` / `container_image.*` / cloud-resource identifiers,
 not Dynatrace runtime entity IDs. To map them to hosts / K8s workloads / cloud entities
-via Smartscape, use the recipes in [entity-enrichment.md](../../dt-sec-contextualization/references/entity-enrichment.md).
+via Smartscape, use the recipes in `dt-sec-contextualization/references/entity-enrichment.md`.
+To verify them against Dynatrace RVA on the same runtime entity, use
+`dt-sec-contextualization/references/external-finding-verification.md`.
